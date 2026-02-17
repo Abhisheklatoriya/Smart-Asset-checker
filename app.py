@@ -2,108 +2,93 @@ import streamlit as st
 import requests
 import pandas as pd
 import re
-from urllib.parse import urljoin
 
 # =========================
-# PASSWORD GATE (simple)
+# LOAD SECRETS
 # =========================
-# ✅ Put your app password here (this is NOT the Smartly API key)
-APP_PASSWORD = "change-me"  # <- change this
+APP_PASSWORD = st.secrets["APP_PASSWORD"]
+DEFAULT_TOKEN = st.secrets["SMARTLY_TOKEN"]
+DEFAULT_COMPANY_ID = st.secrets["SMARTLY_COMPANY_ID"]
+BASE_URL = st.secrets.get("SMARTLY_BASE_URL", "https://api.smartly.io")
+DEFAULT_ENDPOINT_PATH = st.secrets["SMARTLY_ENDPOINT_PATH"]
 
-def check_password() -> bool:
+# =========================
+# PASSWORD GATE
+# =========================
+def check_password():
     if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
 
     if st.session_state.authenticated:
         return True
 
-    st.title("🔒 Smartly Asset Library Checker")
-    st.caption("Enter the app password to continue.")
-    pw = st.text_input("Password", type="password")
+    st.title("🔒 Smartly Asset Checker")
+    pw = st.text_input("Enter Password", type="password")
 
-    col1, col2 = st.columns([1, 3])
-    with col1:
-        login = st.button("Login", type="primary")
-
-    if login:
+    if st.button("Login"):
         if pw == APP_PASSWORD:
             st.session_state.authenticated = True
             st.rerun()
         else:
-            st.error("Incorrect password.")
+            st.error("Incorrect password")
     return False
 
 if not check_password():
     st.stop()
 
 # =========================
-# APP CONFIG
-# =========================
-st.set_page_config(page_title="Smartly Asset Library Checker", layout="wide")
-
-SMARTLY_BASE = "https://api.smartly.io"
-DEFAULT_COMPANY_ID = "5fbbf7dac2b202c44314c1f0"  # from your URL
-
-# =========================
 # HELPERS
 # =========================
-def normalize_name(s: str, ignore_ext: bool = True) -> str:
+def normalize_name(s, ignore_ext=True):
     s = (s or "").strip().lower()
     s = re.sub(r"\s+", " ", s)
     if ignore_ext:
         s = re.sub(r"\.(png|jpg|jpeg|gif|webp|mp4|mov|m4v|zip|html)$", "", s)
     return s
 
-def smartly_get(url: str, token: str, params: dict | None = None) -> dict:
-    headers = {"Authorization": f"Bearer {token}"}
+def smartly_get(token, url, params=None):
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json"
+    }
     r = requests.get(url, headers=headers, params=params, timeout=40)
     r.raise_for_status()
     return r.json()
 
-def extract_items(payload: dict) -> tuple[list, str | None]:
-    """
-    Tries common response shapes.
-    Returns (items, next_cursor)
-    """
+def extract_items(payload):
     items = None
     next_cursor = None
 
-    if isinstance(payload, dict):
-        if "data" in payload and isinstance(payload["data"], list):
-            items = payload["data"]
-        elif "items" in payload and isinstance(payload["items"], list):
-            items = payload["items"]
-        elif "results" in payload and isinstance(payload["results"], list):
-            items = payload["results"]
+    if isinstance(payload.get("data"), list):
+        items = payload["data"]
+    elif isinstance(payload.get("items"), list):
+        items = payload["items"]
+    elif isinstance(payload.get("results"), list):
+        items = payload["results"]
 
-        next_cursor = (
-            payload.get("next_cursor")
-            or payload.get("cursor", {}).get("next")
-            or payload.get("paging", {}).get("next_cursor")
-            or payload.get("page_info", {}).get("next_cursor")
-        )
+    next_cursor = (
+        payload.get("next_cursor")
+        or (payload.get("cursor") or {}).get("next")
+        or (payload.get("paging") or {}).get("next_cursor")
+        or (payload.get("page_info") or {}).get("next_cursor")
+    )
 
     if items is None:
-        raise ValueError(
-            "Unexpected API response shape. "
-            "Your endpoint path may be wrong. Use Smartly DevTools → Network to find the correct endpoint."
-        )
+        raise ValueError("Unexpected API response shape. Check endpoint path.")
 
     return items, next_cursor
 
-def list_all_assets(token: str, endpoint_url: str, limit: int = 200) -> list[dict]:
-    """
-    Fetches all assets via cursor pagination if available.
-    """
+def list_all_assets(token, endpoint_path):
+    url = BASE_URL.rstrip("/") + "/" + endpoint_path.lstrip("/")
     all_items = []
     cursor = None
 
-    for _ in range(300):  # safety limit
-        params = {"limit": limit}
+    for _ in range(300):
+        params = {"limit": 200}
         if cursor:
             params["cursor"] = cursor
 
-        payload = smartly_get(endpoint_url, token, params=params)
+        payload = smartly_get(token, url, params=params)
         items, next_cursor = extract_items(payload)
 
         all_items.extend(items)
@@ -114,51 +99,38 @@ def list_all_assets(token: str, endpoint_url: str, limit: int = 200) -> list[dic
 
     return all_items
 
+def pick_asset_name(asset):
+    return asset.get("name") or asset.get("file_name") or asset.get("filename") or asset.get("title")
+
 # =========================
 # UI
 # =========================
 st.title("Smartly Asset Library Checker")
 
 with st.sidebar:
-    st.header("Inputs")
+    st.header("Configuration")
 
-    # ✅ Smartly API token entered in Streamlit UI (not in code / not in secrets)
-    token = st.text_input("Producer API Token", type="password", help="Paste your Smartly Producer API token here.")
+    # Optional override
+    token_override = st.text_input("Override Smartly Token (optional)", type="password")
+    company_id_override = st.text_input("Override Company ID (optional)")
 
-    company_id = st.text_input("Company ID", value=DEFAULT_COMPANY_ID)
-
-    st.caption("If your org uses a different Asset Library endpoint, paste it here.")
-    endpoint_path = st.text_input(
-        "Asset list endpoint path",
-        value=f"/v1.0/companies/{company_id}/media",
-        help="Tip: Open Smartly Asset Library → DevTools → Network → find the request that loads the list, and copy its path."
-    )
-
-    ignore_ext = st.toggle("Ignore file extensions (.png/.mp4/etc.)", value=True)
+    ignore_ext = st.toggle("Ignore file extensions", value=True)
     match_mode = st.selectbox("Match mode", ["Exact", "Contains"])
 
-    colA, colB = st.columns(2)
-    with colA:
-        run = st.button("Check", type="primary")
-    with colB:
-        if st.button("Logout"):
-            st.session_state.authenticated = False
-            st.rerun()
+    if st.button("Logout"):
+        st.session_state.authenticated = False
+        st.rerun()
+
+token = token_override if token_override else DEFAULT_TOKEN
+company_id = company_id_override if company_id_override else DEFAULT_COMPANY_ID
+endpoint_path = DEFAULT_ENDPOINT_PATH.replace(DEFAULT_COMPANY_ID, company_id)
 
 st.write("Paste filenames (one per line):")
-pasted = st.text_area(
-    "",
-    height=220,
-    placeholder="Example:\n2026_RHE_IGN_EN_Q1 Always On_AWR ... .mp4\n..."
-)
+pasted = st.text_area("", height=220)
 
-if run:
+if st.button("Check Assets", type="primary"):
     if not token:
-        st.error("Please paste your Producer API token.")
-        st.stop()
-
-    if not company_id:
-        st.error("Please enter company_id.")
+        st.error("No Smartly token available.")
         st.stop()
 
     raw_inputs = [x.strip() for x in pasted.splitlines() if x.strip()]
@@ -166,89 +138,47 @@ if run:
         st.error("Paste at least one filename.")
         st.stop()
 
-    endpoint_url = urljoin(SMARTLY_BASE, endpoint_path.strip())
-
-    with st.spinner("Fetching Asset Library items from Smartly..."):
+    with st.spinner("Fetching assets from Smartly..."):
         try:
-            assets = list_all_assets(token, endpoint_url, limit=200)
-        except requests.HTTPError as e:
-            st.error(f"Smartly API error: {e}")
-            st.info(
-                "Fix: In Smartly Asset Library, open DevTools → Network, reload page, "
-                "find the request that loads the file list, and copy that request path into the endpoint field."
-            )
-            st.stop()
+            assets = list_all_assets(token, endpoint_path)
         except Exception as e:
-            st.error(f"Failed to parse API response: {e}")
-            st.info("Most likely the endpoint path is wrong for your org.")
+            st.error(f"API Error: {e}")
             st.stop()
 
-    # Build lookup
     asset_records = []
     norm_index = {}
 
     for a in assets:
-        name = a.get("name") or a.get("file_name") or a.get("filename") or a.get("title")
+        name = pick_asset_name(a)
         if not name:
             continue
-        norm = normalize_name(name, ignore_ext=ignore_ext)
-        asset_records.append({"asset_id": a.get("id"), "asset_name": name, "norm": norm})
-        norm_index.setdefault(norm, []).append({"id": a.get("id"), "name": name})
+        norm = normalize_name(name, ignore_ext)
+        asset_records.append({"id": a.get("id"), "name": name, "norm": norm})
+        norm_index.setdefault(norm, []).append(name)
 
-    # Match
-    found_rows = []
-    missing_rows = []
+    found = []
+    missing = []
 
     for fn in raw_inputs:
-        nfn = normalize_name(fn, ignore_ext=ignore_ext)
+        nfn = normalize_name(fn, ignore_ext)
 
         if match_mode == "Exact":
             matches = norm_index.get(nfn, [])
         else:
-            matches = []
-            for ar in asset_records:
-                if nfn and (nfn in ar["norm"] or ar["norm"] in nfn):
-                    matches.append({"id": ar["asset_id"], "name": ar["asset_name"]})
+            matches = [ar["name"] for ar in asset_records if nfn in ar["norm"]]
 
         if matches:
-            for m in matches[:10]:  # cap matches per input
-                found_rows.append({
-                    "input_filename": fn,
-                    "matched_asset_id": m.get("id"),
-                    "matched_asset_name": m.get("name"),
-                })
+            for m in matches[:10]:
+                found.append({"input": fn, "matched": m})
         else:
-            missing_rows.append({"input_filename": fn})
+            missing.append({"input": fn})
 
-    # Output
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Inputs", len(raw_inputs))
-    c2.metric("Found rows", len(found_rows))
-    c3.metric("Missing", len(missing_rows))
+    st.metric("Inputs", len(raw_inputs))
+    st.metric("Found", len(found))
+    st.metric("Missing", len(missing))
 
     st.subheader("Missing")
-    missing_df = pd.DataFrame(missing_rows)
-    st.dataframe(missing_df, use_container_width=True, height=260)
-    if not missing_df.empty:
-        st.download_button(
-            "Download Missing CSV",
-            missing_df.to_csv(index=False).encode("utf-8"),
-            file_name="missing_assets.csv",
-            mime="text/csv",
-        )
+    st.dataframe(pd.DataFrame(missing))
 
     st.subheader("Found")
-    found_df = pd.DataFrame(found_rows)
-    st.dataframe(found_df, use_container_width=True, height=360)
-    if not found_df.empty:
-        st.download_button(
-            "Download Found CSV",
-            found_df.to_csv(index=False).encode("utf-8"),
-            file_name="found_assets.csv",
-            mime="text/csv",
-        )
-
-    with st.expander("Debug (optional)"):
-        st.write("Endpoint URL used:", endpoint_url)
-        st.write("Assets fetched (raw count):", len(assets))
-        st.write("Assets indexed (with names):", len(asset_records))
+    st.dataframe(pd.DataFrame(found))
